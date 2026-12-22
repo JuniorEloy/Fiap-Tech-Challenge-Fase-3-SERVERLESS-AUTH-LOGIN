@@ -65,7 +65,7 @@ jobs:
             --python-version 3.12 \
             --only-binary :all: \
             -r requirements.txt
-          cp src/handler.py build/
+          cp -r src/* build/
 
       - name: Configurar credenciais AWS (Learner Lab)
         uses: aws-actions/configure-aws-credentials@v6
