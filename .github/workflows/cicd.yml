@@ -61,7 +61,7 @@ jobs:
           uv export --frozen --no-dev --no-hashes -o requirements.txt
           uv pip install \
             --target build \
-            --python-platform x86_64-manylinux2014 \
+            --python-platform x86_64-manylinux_2_28 \
             --python-version 3.12 \
             --only-binary :all: \
             -r requirements.txt
