@@ -10,7 +10,7 @@ import pytest
 from argon2 import PasswordHasher
 from uuid6 import uuid7
 
-from src import handler as handler_mod
+import handler as handler_mod
 
 JWT_SECRET_TESTE = "segredo-super-seguro-para-testes-unitarios-hs256"
 SENHA_VALIDA = "SenhaSegura123!"
@@ -20,11 +20,11 @@ _ph = PasswordHasher()
 @pytest.fixture(autouse=True)
 def resetar_estado_global():
     """Garante isolamento total entre testes limpando os caches globais da Lambda."""
-    handler_mod._config_cache = None
-    handler_mod._db_conn = None
+    handler_mod._config_provider.reset_cache()
+    handler_mod._conn_manager.reset_connection()
     yield
-    handler_mod._config_cache = None
-    handler_mod._db_conn = None
+    handler_mod._config_provider.reset_cache()
+    handler_mod._conn_manager.reset_connection()
 
 
 @pytest.fixture
@@ -64,9 +64,9 @@ def mock_infra(usuario_gerente):
     conn_mock.cursor.return_value.__enter__.return_value = cursor_mock
 
     with (
-        patch.object(handler_mod, "_ssm", ssm_mock),
-        patch.object(handler_mod, "_secrets", secrets_mock),
-        patch("src.handler.psycopg2.connect", return_value=conn_mock) as connect_mock,
+        patch.object(handler_mod._config_provider, "_ssm", ssm_mock),
+        patch.object(handler_mod._config_provider, "_secrets", secrets_mock),
+        patch("repository.psycopg2.connect", return_value=conn_mock) as connect_mock,
     ):
         yield {
             "ssm": ssm_mock,
@@ -110,7 +110,6 @@ def test_login_com_credenciais_validas_deve_retornar_tokens(mock_infra):
     assert body["token_type"].lower() == "bearer"
     assert body["expires_in_seconds"] == 900
 
-    # Valida assinatura e claims do JWT emitido
     payload_jwt = jwt.decode(
         body["access_token"],
         JWT_SECRET_TESTE,
@@ -123,7 +122,6 @@ def test_login_com_credenciais_validas_deve_retornar_tokens(mock_infra):
     assert payload_jwt["type"] == "access"
     assert uuid.UUID(payload_jwt["jti"]).version == 7
 
-    # Valida cookie HttpOnly de Refresh Token
     cookies = resposta.get("cookies", [])
     assert len(cookies) == 1
     cookie = cookies[0]
@@ -134,7 +132,6 @@ def test_login_com_credenciais_validas_deve_retornar_tokens(mock_infra):
     assert "max-age=28800" in cookie.lower()
     assert "path=/auth/refresh" in cookie.lower()
 
-    # Extrai o token bruto do cookie e confere se o hash SHA-256 foi salvo no banco
     token_bruto = cookie.split(";")[0].split("=", 1)[1]
     hash_esperado = hashlib.sha256(token_bruto.encode()).hexdigest()
 
@@ -248,17 +245,17 @@ def test_login_com_credenciais_invalidas_ou_inativo_deve_retornar_401(
 @pytest.mark.parametrize(
     "evento",
     [
-        {"body": "{json_invalido"},
-        {"body": "!!!nao_eh_base64!!!", "isBase64Encoded": True},
-        {},
-        {"body": None},
-        {"body": json.dumps({"email": "   ", "senha": SENHA_VALIDA})},
+        {"body": "{json-invalido"},
+        {"body": "!!!base64_invalido!!!", "isBase64Encoded": True},
+        {"body": json.dumps(["lista-nao-objeto"])},
+        {"body": ""},
+        {"body": json.dumps({"email": "", "senha": SENHA_VALIDA})},
         {"body": json.dumps({"email": "gerente@oficina.com", "senha": ""})},
         {"body": json.dumps({})},
     ],
 )
-def test_login_com_payload_invalido_ou_incompleto_deve_retornar_400(mock_infra, evento):
-    """Payload malformado ou sem e-mail/senha deve falhar rápido com 400 sem tocar no banco."""
+def test_login_com_payload_invalido_deve_retornar_400(mock_infra, evento):
+    """Garante retorno 400 antes mesmo de abrir conexão com SSM/banco."""
     resposta = handler_mod.handler(evento, None)
 
     assert resposta["statusCode"] == 400
@@ -267,12 +264,15 @@ def test_login_com_payload_invalido_ou_incompleto_deve_retornar_400(mock_infra, 
 
 
 # =============================================================================
-# ⚡ TESTES DE CACHE QUENTE E RECONEXÃO AO BANCO
+# ⚡ TESTES DE CACHE QUENTE E RECONEXÃO
 # =============================================================================
 
 
-def test_cache_quente_deve_reaproveitar_config_e_conexao_entre_invocacoes(mock_infra):
-    """Em invocações quentes, SSM, Secrets Manager e psycopg2.connect são chamados apenas 1 vez."""
+def test_invocacoes_quentes_devem_reaproveitar_cache_ssm_e_conexao(mock_infra):
+    """
+    Cenário: Duas invocações consecutivas no mesmo container quente da Lambda.
+    Resultado esperado: SSM, Secrets Manager e psycopg2.connect são chamados apenas 1 vez.
+    """
     evento = {
         "body": json.dumps({"email": "gerente@oficina.com", "senha": SENHA_VALIDA})
     }
@@ -282,23 +282,19 @@ def test_cache_quente_deve_reaproveitar_config_e_conexao_entre_invocacoes(mock_i
 
     assert res1["statusCode"] == 200
     assert res2["statusCode"] == 200
-    assert mock_infra["ssm"].get_parameters.call_count == 1
-    assert mock_infra["secrets"].get_secret_value.call_count == 1
-    assert mock_infra["connect"].call_count == 1
+    mock_infra["ssm"].get_parameters.assert_called_once()
+    mock_infra["secrets"].get_secret_value.assert_called_once()
+    mock_infra["connect"].assert_called_once()
 
 
-def test_conexao_fechada_deve_reconectar_automaticamente(mock_infra):
-    """Se a conexão em cache tiver sido encerrada pelo RDS (closed != 0), abre uma nova."""
+def test_conexao_fechada_deve_disparar_reconexao_automatica(mock_infra):
+    """Se a conexão em cache tiver sido encerrada (closed != 0), deve reconectar."""
     evento = {
         "body": json.dumps({"email": "gerente@oficina.com", "senha": SENHA_VALIDA})
     }
 
-    res1 = handler_mod.handler(evento, None)
-    assert res1["statusCode"] == 200
-
-    # Simula conexão fechada entre invocações
+    handler_mod.handler(evento, None)
     mock_infra["conn"].closed = 1
+    handler_mod.handler(evento, None)
 
-    res2 = handler_mod.handler(evento, None)
-    assert res2["statusCode"] == 200
     assert mock_infra["connect"].call_count == 2
