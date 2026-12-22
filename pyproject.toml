@@ -1,0 +1,23 @@
+[project]
+name = "mecanicar-lambda-login"
+version = "0.1.0"
+description = "Lambda de login (auth-login) do Mecanicar"
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = [
+    "argon2-cffi>=25.1.0",
+    "boto3>=1.45.6",
+    "psycopg2-binary>=2.9.13",
+    "pyjwt>=2.15.1",
+    "uuid6>=2025.0.1",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "pytest-cov>=7.1.0",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
