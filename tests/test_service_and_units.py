@@ -127,3 +127,30 @@ def test_login_service_deve_rejeitar_usuario_inativo_sem_gravar_sessao():
 def test_login_request_deve_rejeitar_json_nao_objeto():
     with pytest.raises(PayloadInvalidoError):
         LoginRequest.from_event({"body": "[1, 2, 3]"})
+
+
+def test_config_provider_usa_variaveis_de_ambiente_sem_chamar_aws(monkeypatch):
+    from unittest.mock import MagicMock
+    from config import AppSettings, ConfigProvider
+
+    monkeypatch.setenv("DB_HOST", "rds.interno.local")
+    monkeypatch.setenv("DB_PORT", "5432")
+    monkeypatch.setenv("DB_NAME", "mecanicar")
+    monkeypatch.setenv("DB_USER", "mecanicar_admin")
+    monkeypatch.setenv("DB_PASSWORD", "senha-super-secreta")
+    monkeypatch.setenv("JWT_SECRET_KEY", "jwt-secret-env")
+
+    ssm_mock = MagicMock()
+    secrets_mock = MagicMock()
+    provider = ConfigProvider(AppSettings.from_env(), ssm_client=ssm_mock, secrets_client=secrets_mock)
+
+    cfg = provider.get_config()
+
+    assert cfg.host == "rds.interno.local"
+    assert cfg.port == 5432
+    assert cfg.dbname == "mecanicar"
+    assert cfg.user == "mecanicar_admin"
+    assert cfg.password == "senha-super-secreta"
+    assert cfg.jwt_secret == "jwt-secret-env"
+    ssm_mock.get_parameters.assert_not_called()
+    secrets_mock.get_secret_value.assert_not_called()
